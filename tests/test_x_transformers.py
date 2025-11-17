@@ -1,3 +1,7 @@
+""" 执行完整的 encoder-decoder 结构的 transformer 的计算过程
+"""
+
+
 import pytest
 param = pytest.mark.parametrize
 

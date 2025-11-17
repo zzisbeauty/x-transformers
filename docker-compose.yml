@@ -1,0 +1,33 @@
+version: '3.8'
+
+services:
+  xtransformers:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: xtransformers_local:latest
+    container_name: xtransformers_container
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+      - HF_HOME=/workspace/.cache/huggingface  # HuggingFace 缓存目录
+      - MODEL_SCOPE_HOME=/workspace/.cache/modelscope  # ModelScope 缓存目录
+    volumes:
+      # 项目代码
+      - /home/nvidia/Desktop/x-transformers:/workspace/x-transformers
+      # 本地模型
+      - /home/nvidia/Desktop/localmodels:/workspace/models
+      # 本地数据
+      - /home/nvidia/Desktop/localdatasets:/workspace/datasets
+      # 缓存 / 临时文件
+      - /home/nvidia/Desktop/cachedatas/x-transformers:/workspace/cache
+      # HuggingFace 缓存
+      - /home/nvidia/.cache/huggingface:/workspace/.cache/huggingface
+      # ModelScope 缓存
+      - /home/nvidia/.cache/modelscope:/workspace/.cache/modelscope
+    working_dir: /workspace/x-transformers
+    stdin_open: true
+    tty: true
+    restart: always
+

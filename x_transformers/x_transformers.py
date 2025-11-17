@@ -1730,12 +1730,12 @@ class Attention(Module):
         additional_key_values: tuple[Tensor, Tensor] | None = None,
         additional_key_value_mask = None,
         kv_input_residual = None,
-    ):
+    ):  # --------------
         b, n, h, kv_h, head_scale, num_mem_kv, device, has_context, qkv_receive_diff_residuals, is_multi_latent_attn = x.shape[0], x.shape[1], self.heads, self.kv_heads, self.head_scale, self.num_mem_kv, x.device, exists(context), self.qkv_receive_diff_residuals, self.use_latent_kv
 
         # an interesting possibility with hyper connections
         # having queries, keys, values be routed from different layers
-
+        # 处理 Hyper Connections (超连接)，这是一个高级特性,允许 Q、K、V 从不同的层接收输入，首先确保这个特性只能用于自注意力,不能用于交叉注意力
         assert not (qkv_receive_diff_residuals and has_context), 'qkv receiving different sequences can only be used for self attention'
 
         if qkv_receive_diff_residuals:
@@ -1746,34 +1746,42 @@ class Attention(Module):
             kv_input = default(context, x)
             q_input, k_input, v_input = x, kv_input, kv_input
 
-        # done for free transformer
+        # done for free transformer | 添加残差连接 (Free Transformer)
 
         if exists(kv_input_residual):
             k_input = k_input + kv_input_residual
             v_input = v_input + kv_input_residual
 
-        if exists(mem):
+        if exists(mem): # 处理记忆 (Memory)
             k_input, mem_packed_shape = pack([mem, k_input], 'b * d')
             v_input, _ = pack([mem, v_input], 'b * d')
 
         # multi-latent attention logic
         # https://arxiv.org/abs/2405.04434 - Deepseek-AI team
-
+        # 为 DeepSeek-AI 团队提出的 multi-latent attention 机制初始化 k_sub_heads 变量，这个变量将存储从原始序列派生的可旋转的键子头,用于"解耦 RoPE"技术。
+        # 保留位置信息: 虽然主要的 K/V 通过低维潜在空间传递,但位置编码(RoPE)需要在原始序列空间中应用才有效
+        # 部分头直接来自原始序列: k_sub_heads 存储一部分键头,这些头直接从原始输入序列派生,不经过潜在空间压缩
+        # 可旋转性: 这些子头可以接受旋转位置编码(RoPE),在后续代码中会被应用
         k_sub_heads = None # the rotateable subheads of keys derived from base sequence
 
+        # 处理 Latent Q (可选)，如果启用了 latent Q,将查询投影到潜在空间，这是通过线性投影实现的
         if self.use_latent_q:
             q_input = self.to_latent_q(q_input)
 
+        # Multi-Latent Attention 主逻辑
         if is_multi_latent_attn:
             assert not qkv_receive_diff_residuals
             needs_k_sub_heads = exists(self.to_rotateable_k)
 
+            # 投影到潜在空间
             latent_kv_input = self.to_latent_kv(k_input)
 
+            # 创建可旋转的键子头
             if needs_k_sub_heads:
                 rotateable_k = self.to_rotateable_k(k_input)
                 k_sub_heads = self.split_rotateable_k_heads(rotateable_k)
 
+            # 处理 KV 缓存， 如果有缓存,将新的潜在 KV 和子头与缓存的内容拼接， 这对于自回归生成至关重要。
             if exists(cache):
                 cached_latent_kv, maybe_cached_k_sub_heads = cache.cached_kv
                 latent_kv_input = cat((cached_latent_kv, latent_kv_input), dim = -2)
@@ -1781,22 +1789,25 @@ class Attention(Module):
                 if exists(maybe_cached_k_sub_heads):
                     k_sub_heads = cat((maybe_cached_k_sub_heads, k_sub_heads), dim = -2)
 
+            # 保存中间结果,如果需要返回中间结果,保存潜在 KV 和子头以供下次使用 
             if return_intermediates:
                 cached_kv = (latent_kv_input, k_sub_heads)
 
+            # 更新输入
             k_input = v_input = latent_kv_input
 
-        # query, key, value projection
-
+        # query, key, value projection ，真正的注意力计算过程
+        # 输出的 q k v 的维度 = dim_head * heads ， 和词表大小无关
         q = self.to_q(q_input)
         k = self.to_k(k_input)
         v = self.to_v(v_input)
-
+        # 投影后,这些张量会被分割成多个注意力头
         q = self.split_q_heads(q)
         k = self.split_k_heads(k)
         v = self.split_v_heads(v)
 
-        # take care of decoupled rope from multi-latent attention
+        # take care of decoupled rope from multi-latent attention, 后续处理:在后续代码中,k_sub_heads 会与从潜在空间投影出的键拼接在一起
+        # 然后,只有 k_sub_heads 对应的头会接受 RoPE 旋转. 因为 rotate_num_heads 被设置为 latent_rope_subheads 的值
 
         if exists(k_sub_heads):
             k = cat((k, k_sub_heads), dim = 1)
@@ -1811,7 +1822,7 @@ class Attention(Module):
             value_residual_mix = self.to_value_residual_mix(q_input)
             v = value_residual.lerp(v, value_residual_mix)
 
-        # qk normalization
+        # qk normalization - qk 归一化：对 query 和 key 进行 L2 归一化,这相当于使用余弦相似度计算注意力
 
         if self.qk_norm:
             qk_l2norm = partial(l2norm, groups = self.qk_norm_groups)
@@ -2457,7 +2468,7 @@ class AttentionLayers(Module):
         is_first_cross_attn = True
         learned_value_residual_mix &= add_value_residual
 
-        # iterate and construct layers
+        # iterate and construct layers - ，'c' 表示交叉注意力层，'f' 表示前馈层
 
         for ind, (layer_type, layer_shift_tokens) in enumerate(zip(self.layer_types, shift_tokens)):
 
@@ -2473,24 +2484,24 @@ class AttentionLayers(Module):
 
             layer_qkv_receives_diff_view = layer_type == 'a' and qkv_receive_diff_residuals and not (is_first_self_attn and integrate_layers)
 
-            if layer_type == 'a':
+            if layer_type == 'a': # 创建 'a' 表示注意力层
                 self_attn_learned_value_residual = learned_value_residual_mix and not is_first_self_attn
 
                 layer = Attention(dim, heads = heads, causal = causal, qkv_receive_diff_residuals = layer_qkv_receives_diff_view, learned_value_residual_mix = self_attn_learned_value_residual, rotate_num_heads = rotate_num_heads, **attn_kwargs)
                 is_first_self_attn = False
 
-            elif layer_type == 'c':
+            elif layer_type == 'c': # 'c' (交叉注意力层)：创建用于编码器-解码器架构的交叉注意力 Attention 模块。
                 layer = Attention(dim, heads = heads, **{**attn_kwargs, **cross_attn_kwargs})
                 is_first_cross_attn = False
 
-            elif layer_type == 'f':
+            elif layer_type == 'f': # 'f' (前馈层)：创建 FeedForward 模块，如果使用 macaron 配置则应用 0.5 缩放。
                 layer = FeedForward(dim, **ff_kwargs)
                 layer = layer if not macaron else Scale(0.5, layer)
 
             else:
                 raise Exception(f'invalid layer type {layer_type}')
 
-            if layer_shift_tokens > 0:
+            if layer_shift_tokens > 0: # 如果 layer_shift_tokens > 0，使用 ShiftTokens 包装层以实现 token 移位功能
                 shift_range_upper = layer_shift_tokens + 1
                 shift_range_lower = -layer_shift_tokens if not causal else 0
                 layer = ShiftTokens(range(shift_range_lower, shift_range_upper), layer)
@@ -2855,11 +2866,11 @@ class AttentionLayers(Module):
                 pre_norm = maybe(partial)(pre_norm, **norm_kwargs)
                 post_branch_norm = maybe(partial)(post_branch_norm, **norm_kwargs)
                 post_main_norm = maybe(partial)(post_main_norm, **norm_kwargs)
-
-            if exists(inp_inject):
+            
+            if exists(inp_inject): # todo 开始注意力之前的残差连接计算
                 x = x + inp_inject
 
-            if exists(pre_norm):
+            if exists(pre_norm): # todo 开始注意力之前的归一化计算
                 x = pre_norm(x)
 
                 if layer_type == 'a' and exists(layer_mem):
@@ -2867,21 +2878,21 @@ class AttentionLayers(Module):
 
             block = partial(block, **block_forward_kwargs)
 
-            # handle maybe value residuals
+            # handle maybe value residuals - 值残差的计算
 
             maybe_self_attn_value_residual = None
             maybe_cross_attn_value_residual = None
 
-            if self.add_value_residual:
+            if self.add_value_residual: # =============================================================================
                 if exists(first_self_attn_inter):
                     maybe_self_attn_value_residual = first_self_attn_inter.values
 
                 if exists(first_cross_attn_inter):
                     maybe_cross_attn_value_residual = first_cross_attn_inter.values
 
-            # forward depending on layer type
+            # forward depending on layer type - KV cache 的产生和存储就发生在这里
 
-            if layer_type == 'a':
+            if layer_type == 'a': # 参数 cache = next(iter_attn_cache, None): 传入上一次的 KV cache
                 out, inter = block(x, mask = mask, context_mask = self_attn_kv_mask, attn_mask = attn_mask, rel_pos = self.rel_pos, pos = pos, rotary_pos_emb = rotary_pos_emb, additional_key_values = next(iter_self_attn_kv, None), additional_key_value_mask = additional_kv_mask, prev_attn = prev_attn, cache = next(iter_attn_cache, None), mem = layer_mem, mem_mask = layer_mem_mask, attn_bias = attn_bias, kv_input_residual = next(self_attn_kv_residuals_iter, None), value_residual = maybe_self_attn_value_residual, return_intermediates = True)
             elif layer_type == 'c':
                 out, inter = block(x, context = context, mask = mask, context_mask = context_mask, prev_attn = prev_cross_attn, cache = next(iter_attn_cache, None), kv_input_residual = next(cross_attn_kv_residuals_iter, None), value_residual = maybe_cross_attn_value_residual, **cross_attn_rotary_pos_emb, return_intermediates = True)
@@ -2952,7 +2963,7 @@ class Encoder(AttentionLayers):
 class Decoder(AttentionLayers):
     def __init__(self, **kwargs):
         assert 'causal' not in kwargs, 'cannot set causality on decoder'
-        super().__init__(causal = True, **kwargs)
+        super().__init__(causal = True, **kwargs) # **kwargs 表示将要基于父类的参数初始化自己
 
 class PrefixDecoder(AttentionLayers):
     def __init__(self, **kwargs):
